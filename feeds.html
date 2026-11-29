@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Feeds">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="color-scheme" content="light dark">
+<title>Feeds</title>
+<style>
+:root{--bg:#f6f6f4;--card:#fff;--text:#1c1c1e;--muted:#6b6b70;--line:#e3e3e0;--accent:#0a66d6}
+@media (prefers-color-scheme:dark){:root{--bg:#111113;--card:#1c1c1f;--text:#f2f2f4;--muted:#9a9aa0;--line:#2c2c30;--accent:#5aa2ff}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);font:17px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:8px;padding:12px 16px;background:var(--bg);border-bottom:1px solid var(--line)}
+header h1{flex:1;margin:0;font-size:22px}
+button{font:inherit;color:var(--accent);background:none;border:0;padding:8px 10px;border-radius:10px}
+button:active{background:var(--line)}
+main{max-width:720px;margin:0 auto;padding:8px 16px 40px}
+.item{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:10px 0}
+.item .t{font-weight:600}
+.item.read .t{font-weight:400;color:var(--muted)}
+.meta{font-size:13px;color:var(--muted);margin-top:2px}
+.status{color:var(--muted);text-align:center;padding:30px 10px}
+.err{color:#c0392b;font-size:14px;margin:6px 0}
+article h2{margin:8px 0 4px;font-size:24px;line-height:1.25}
+article p{white-space:pre-wrap}
+.open{display:inline-block;margin-top:6px;padding:12px 18px;border-radius:12px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600}
+.row{display:flex;gap:8px;margin:12px 0}
+input{flex:1;min-width:0;font:inherit;padding:11px 12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text)}
+.feed{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.feed span{flex:1;word-break:break-all;font-size:15px}
+.feed button{color:#c0392b}
+</style>
+</head>
+<body>
+<header>
+  <button id="back" hidden>‹ Back</button>
+  <h1 id="title">Feeds</h1>
+  <button id="refresh" aria-label="Refresh">↻</button>
+  <button id="manage">Sources</button>
+</header>
+<main id="main"></main>
+<script>
+const PROXIES = [
+  u => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u),
+  u => "https://corsproxy.io/?" + encodeURIComponent(u)
+];
+const store = {
+  get(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+let feeds = store.get("feeds", []);
+let read = new Set(store.get("read", []));
+let items = [], errors = [], loading = false, view = "list", current = null;
+
+const $ = id => document.getElementById(id);
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v);
+  }
+  for (const kid of kids) el.append(kid);
+  return el;
+}
+const plain = html => {
+  const d = new DOMParser().parseFromString(html || "", "text/html");
+  return (d.body.textContent || "").replace(/\s+/g, " ").trim();
+};
+const safeUrl = u => /^https?:\/\//i.test(u || "") ? u : "";
+const ago = d => {
+  if (!d) return "";
+  const m = Math.round((Date.now() - d) / 60000);
+  if (m < 60) return Math.max(m, 1) + "m";
+  if (m < 1440) return Math.round(m / 60) + "h";
+  if (m < 43200) return Math.round(m / 1440) + "d";
+  return new Date(d).toLocaleDateString();
+};
+
+function parseFeed(xml, url) {
+  const doc = new DOMParser().parseFromString(xml, "text/xml");
+  if (doc.querySelector("parsererror")) throw new Error("Not valid XML");
+  const nodes = [...doc.querySelectorAll("item, entry")];
+  if (!nodes.length) throw new Error("No articles found");
+  const q = (el, sel) => (el.querySelector(sel)?.textContent || "").trim();
+  const feedTitle = plain(q(doc, "channel > title, feed > title")) || url;
+  return nodes.map(el => {
+    const atomLink = el.querySelector('link[rel="alternate"], link:not([rel])')?.getAttribute("href");
+    const link = safeUrl(atomLink || q(el, "link") || q(el, "guid"));
+    const t = Date.parse(q(el, "pubDate, published, updated, date"));
+    const title = plain(q(el, "title")) || "(untitled)";
+    return {
+      id: link || title, title, link, feed: feedTitle,
+      date: isNaN(t) ? 0 : t,
+      summary: plain(q(el, "encoded, content, description, summary")).slice(0, 2000)
+    };
+  }).slice(0, 20);
+}
+
+async function fetchText(url) {
+  let lastErr;
+  for (const make of PROXIES) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetch(make(url), { signal: ctl.signal });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return await r.text();
+    } catch (e) { lastErr = e; } finally { clearTimeout(timer); }
+  }
+  throw lastErr || new Error("Fetch failed");
+}
+
+async function refresh() {
+  if (loading || !feeds.length) return render();
+  loading = true; errors = []; render();
+  const results = await Promise.allSettled(feeds.map(async u => parseFeed(await fetchText(u), u)));
+  items = [];
+  results.forEach((r, i) => {
+    if (r.status === "fulfilled") items.push(...r.value);
+    else errors.push(feeds[i] + ": " + (r.reason?.message || "failed"));
+  });
+  items.sort((a, b) => b.date - a.date);
+  loading = false; render();
+}
+
+function render() {
+  const main = $("main");
+  main.replaceChildren();
+  $("back").hidden = view === "list";
+  $("refresh").hidden = view !== "list";
+  $("manage").hidden = view !== "list";
+  if (view === "list") {
+    $("title").textContent = "Feeds";
+    if (!feeds.length) {
+      main.append(h("div", { class: "status" }, "No sources yet. Tap Sources to add an RSS or Atom feed URL."));
+      return;
+    }
+    if (loading) main.append(h("div", { class: "status" }, "Loading…"));
+    errors.forEach(e => main.append(h("div", { class: "err" }, e)));
+    if (!loading && !items.length && !errors.length) main.append(h("div", { class: "status" }, "Tap ↻ to load articles."));
+    items.forEach(it => {
+      main.append(h("div", { class: "item" + (read.has(it.id) ? " read" : ""), onclick: () => open(it) },
+        h("div", { class: "t" }, it.title),
+        h("div", { class: "meta" }, it.feed + (it.date ? " · " + ago(it.date) : ""))));
+    });
+  } else if (view === "article") {
+    $("title").textContent = "";
+    const it = current;
+    main.append(h("article", {},
+      h("div", { class: "meta" }, it.feed + (it.date ? " · " + new Date(it.date).toLocaleString() : "")),
+      h("h2", {}, it.title),
+      h("p", {}, it.summary || "(No summary in this feed.)"),
+      it.link ? h("a", { class: "open", href: it.link, target: "_blank", rel: "noopener" }, "Open original") : ""));
+  } else {
+    $("title").textContent = "Sources";
+    const input = h("input", { type: "url", placeholder: "https://example.com/feed.xml", autocapitalize: "off", autocorrect: "off" });
+    const add = () => {
+      const u = input.value.trim();
+      if (!safeUrl(u) || feeds.includes(u)) return;
+      feeds.push(u); store.set("feeds", feeds); input.value = ""; render();
+    };
+    input.addEventListener("keydown", e => { if (e.key === "Enter") add(); });
+    main.append(h("div", { class: "row" }, input, h("button", { onclick: add }, "Add")));
+    feeds.forEach(u => main.append(h("div", { class: "feed" }, h("span", {}, u),
+      h("button", { onclick: () => { feeds = feeds.filter(f => f !== u); store.set("feeds", feeds); items = items.filter(i => feeds.length); render(); } }, "Remove"))));
+    if (!feeds.length) main.append(h("div", { class: "status" }, "Add a feed URL above."));
+  }
+}
+
+function open(it) {
+  read.add(it.id); store.set("read", [...read].slice(-1000));
+  current = it; view = "article"; render(); scrollTo(0, 0);
+}
+$("back").onclick = () => {
+  const wasSources = view === "sources";
+  view = "list"; render();
+  if (wasSources) refresh();
+};
+$("manage").onclick = () => { view = "sources"; render(); };
+$("refresh").onclick = refresh;
+render();
+if (feeds.length) refresh();
+</script>
+</body>
+</html>
